@@ -1,0 +1,26 @@
+# Vivado project files
+*.runs/
+*.sim/
+*.cache/
+*.hw/
+*.ip_user_files/
+*.xpr
+*.jou
+*.log
+*.str
+*.wdb
+
+# Bitstream (too large for git)
+*.bit
+*.bin
+*.ltx
+
+# OS files
+.DS_Store
+Thumbs.db
+*.swp
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
