@@ -42,12 +42,20 @@ module v2_cnn_top #(
     assign s_axi_lite_bresp = 2'b00;
     assign s_axi_lite_rresp = 2'b00;
 
-    // =====================================================
     // Registers
-    // =====================================================
     reg [31:0] ctrl_reg;
     reg [31:0] status_reg;
     reg [7:0]  weight_reg [0:8];
+
+    // INT8 requantization parameters
+    reg signed [31:0] m_int_reg;
+    reg        [5:0]  shift_reg;
+    reg signed [31:0] bias_reg;
+
+    // Cycle counter
+    reg [31:0] cycle_count;
+    reg [31:0] cycle_count_latched;
+    reg        counting;
 
     wire start_pulse;
     reg  start_prev;
@@ -60,9 +68,7 @@ module v2_cnn_top #(
     end
     assign start_pulse = ctrl_reg[0] && !start_prev;
 
-    // =====================================================
-    // AXI-Lite Write (simplified handshake)
-    // =====================================================
+    // AXI-Lite Write
     reg [31:0] write_addr_latched;
     reg        aw_done, w_done;
 
@@ -78,6 +84,9 @@ module v2_cnn_top #(
             weight_reg[0] <= 0; weight_reg[1] <= 0; weight_reg[2] <= 0;
             weight_reg[3] <= 0; weight_reg[4] <= 0; weight_reg[5] <= 0;
             weight_reg[6] <= 0; weight_reg[7] <= 0; weight_reg[8] <= 0;
+            m_int_reg <= 32'd1;
+            shift_reg <= 6'd0;
+            bias_reg  <= 32'd0;
         end else begin
             s_axi_lite_awready <= 0;
             s_axi_lite_wready  <= 0;
@@ -97,16 +106,19 @@ module v2_cnn_top #(
                 s_axi_lite_bvalid <= 1;
 
                 case (write_addr_latched[7:0])
-                    8'h00: ctrl_reg <= s_axi_lite_wdata;
-                    8'h10: weight_reg[0] <= s_axi_lite_wdata[7:0];
-                    8'h14: weight_reg[1] <= s_axi_lite_wdata[7:0];
-                    8'h18: weight_reg[2] <= s_axi_lite_wdata[7:0];
-                    8'h1C: weight_reg[3] <= s_axi_lite_wdata[7:0];
-                    8'h20: weight_reg[4] <= s_axi_lite_wdata[7:0];
-                    8'h24: weight_reg[5] <= s_axi_lite_wdata[7:0];
-                    8'h28: weight_reg[6] <= s_axi_lite_wdata[7:0];
-                    8'h2C: weight_reg[7] <= s_axi_lite_wdata[7:0];
-                    8'h30: weight_reg[8] <= s_axi_lite_wdata[7:0];
+                    8'h00: ctrl_reg       <= s_axi_lite_wdata;
+                    8'h10: weight_reg[0]  <= s_axi_lite_wdata[7:0];
+                    8'h14: weight_reg[1]  <= s_axi_lite_wdata[7:0];
+                    8'h18: weight_reg[2]  <= s_axi_lite_wdata[7:0];
+                    8'h1C: weight_reg[3]  <= s_axi_lite_wdata[7:0];
+                    8'h20: weight_reg[4]  <= s_axi_lite_wdata[7:0];
+                    8'h24: weight_reg[5]  <= s_axi_lite_wdata[7:0];
+                    8'h28: weight_reg[6]  <= s_axi_lite_wdata[7:0];
+                    8'h2C: weight_reg[7]  <= s_axi_lite_wdata[7:0];
+                    8'h30: weight_reg[8]  <= s_axi_lite_wdata[7:0];
+                    8'h34: m_int_reg      <= s_axi_lite_wdata;
+                    8'h38: shift_reg      <= s_axi_lite_wdata[5:0];
+                    8'h40: bias_reg       <= s_axi_lite_wdata;
                 endcase
             end
 
@@ -118,9 +130,7 @@ module v2_cnn_top #(
         end
     end
 
-    // =====================================================
-    // AXI-Lite Read (simplified)
-    // =====================================================
+    // AXI-Lite Read
     always @(posedge aclk) begin
         if (!aresetn) begin
             s_axi_lite_arready <= 0;
@@ -145,6 +155,10 @@ module v2_cnn_top #(
                     8'h28: s_axi_lite_rdata <= {24'd0, weight_reg[6]};
                     8'h2C: s_axi_lite_rdata <= {24'd0, weight_reg[7]};
                     8'h30: s_axi_lite_rdata <= {24'd0, weight_reg[8]};
+                    8'h34: s_axi_lite_rdata <= m_int_reg;
+                    8'h38: s_axi_lite_rdata <= {26'd0, shift_reg};
+                    8'h3C: s_axi_lite_rdata <= cycle_count_latched;
+                    8'h40: s_axi_lite_rdata <= bias_reg;
                     default: s_axi_lite_rdata <= 32'hDEADBEEF;
                 endcase
             end
@@ -154,9 +168,7 @@ module v2_cnn_top #(
         end
     end
 
-    // =====================================================
     // CNN Core
-    // =====================================================
     wire [19:0] cnn_data_out;
     wire        cnn_valid_out;
     wire        cnn_valid_in;
@@ -182,18 +194,20 @@ module v2_cnn_top #(
     ) cnn_inst (
         .clk(aclk),
         .rst_n(aresetn),
+        .clear(start_pulse),
         .valid_in(cnn_valid_in),
         .pixel_in(cnn_pixel_in),
         .weight0(weight_reg[0]), .weight1(weight_reg[1]), .weight2(weight_reg[2]),
         .weight3(weight_reg[3]), .weight4(weight_reg[4]), .weight5(weight_reg[5]),
         .weight6(weight_reg[6]), .weight7(weight_reg[7]), .weight8(weight_reg[8]),
+        .bias_in(bias_reg),
+        .m_int(m_int_reg),
+        .shift(shift_reg),
         .data_out(cnn_data_out),
         .valid_out(cnn_valid_out)
     );
 
-    // =====================================================
     // AXI-Stream Master Output
-    // =====================================================
     reg [31:0] out_data_reg;
     reg        out_valid_reg;
     reg        out_last_reg;
@@ -233,8 +247,29 @@ module v2_cnn_top #(
             end
 
             if (start_pulse) begin
-                out_count  <= 0;
-                status_reg <= 0;
+                out_count    <= 0;
+                status_reg   <= 0;
+                out_last_reg <= 0;
+            end
+        end
+    end
+
+    // Cycle counter
+    always @(posedge aclk) begin
+        if (!aresetn) begin
+            cycle_count         <= 0;
+            cycle_count_latched <= 0;
+            counting            <= 0;
+        end else begin
+            if (start_pulse) begin
+                cycle_count <= 0;
+                counting    <= 1;
+            end else if (counting) begin
+                cycle_count <= cycle_count + 1;
+                if (out_valid_reg && m_axis_tready && out_last_reg) begin
+                    cycle_count_latched <= cycle_count + 1;
+                    counting            <= 0;
+                end
             end
         end
     end
